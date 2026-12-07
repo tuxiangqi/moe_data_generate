@@ -4,7 +4,10 @@
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request, RequestStatus
 
+from .qwen4_moe_plugin import register_qwen4_moe
 from .repeat_guard import guard_for_request, write_stop
+
+register_qwen4_moe()
 
 
 class CaptureScheduler(Scheduler):

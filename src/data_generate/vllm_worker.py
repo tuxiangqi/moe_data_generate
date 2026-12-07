@@ -8,7 +8,10 @@ from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu_worker import Worker
 
+from .qwen4_moe_plugin import register_qwen4_moe
 from .vllm_capture import ExpertPredictionCapturer, capture_layers_from_env
+
+register_qwen4_moe()
 
 
 def _capture_routing(

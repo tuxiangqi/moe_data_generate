@@ -18,6 +18,9 @@ dependencies = [
 [project.scripts]
 data-generate = "data_generate:main"
 
+[project.entry-points."vllm.general_plugins"]
+data_generate_qwen4_moe = "data_generate.qwen4_moe_plugin:register_qwen4_moe"
+
 [build-system]
 requires = ["uv_build==0.13.7"]
 build-backend = "uv_build"

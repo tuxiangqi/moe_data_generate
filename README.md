@@ -44,12 +44,12 @@ PY
 
 ## 准备模型和本机配置
 
-使用与原采集一致的 **Qwen3.6-35B-A3B-origin BF16** checkpoint，目录须包含模型配置、tokenizer 和全部权重分片。当前输出格式固定为 40 层、256 个 experts、top-8、hidden size 2048。原权重约 67 GiB，裸机 4090 用 **4 × 24 GiB，TP4** 起步。显存还要容纳 KV cache、采集缓冲区和运行时开销。
+使用 **Qwen4-35B-A3B** checkpoint，目录须包含模型配置、tokenizer（含 `tiktoken.model`）和全部权重分片。当前输出格式固定为 40 层、256 个 experts、top-8、hidden size 2048。`data_generate.qwen4_moe_plugin` 通过 vLLM 0.32.0 插件机制将 `qwen4_moe` / `Qwen4MoeForConditionalGeneration` 映射到内置 `Qwen4Exp` 实现。显存还要容纳 KV cache、采集缓冲区和运行时开销。
 
 下面生成一份用于 smoke 和小批量验收的配置及一条合成输入。编辑第一行的模型路径，Slurm 上则使用计算节点能访问的共享路径。
 
 ```bash
-MODEL=/absolute/path/to/Qwen3.6-35B-A3B-origin
+MODEL=/cognitive_comp/tuxiangqi/models/Qwen4-35B-A3B
 mkdir -p data/quickstart/1-8k
 cat > data/quickstart/1-8k/natural.json <<'JSONL'
 {"id":"quickstart-1","prompt":"Explain how a mixture-of-experts model uses its router to select experts for each token. Give one concrete example.","meta":{"domain":"technical"}}

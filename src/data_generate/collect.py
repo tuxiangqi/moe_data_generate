@@ -78,7 +78,7 @@ def validate_model(model: Path) -> None:
     if not isinstance(settings, dict):
         raise ValueError(f"model config must be a JSON object: {model_config}")
     tokenizer_files = [
-        ("tokenizer.json",), ("tokenizer.model",), ("vocab.json", "merges.txt"),
+        ("tokenizer.json",), ("tokenizer.model",), ("tiktoken.model",), ("vocab.json", "merges.txt"),
     ]
     for names in tokenizer_files:
         if all((model / name).is_file() for name in names):
@@ -396,6 +396,9 @@ def make_engine(config: dict, collect_dir: Path):
     os.environ.setdefault("MOE_REPEAT_MIN_TOKENS", "96")
     os.environ.setdefault("MOE_REPEAT_DIVERSITY_WINDOW", "2048")
     os.environ.setdefault("MOE_REPEAT_DIVERSITY_MAX", "64")
+    from .qwen4_moe_plugin import register_qwen4_moe
+
+    register_qwen4_moe()
     from vllm import LLM
 
     return LLM(
