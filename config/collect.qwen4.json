@@ -1,5 +1,5 @@
 {
-  "per_bucket": 1500,
+  "per_bucket": 500,
   "max_new_tokens": 32768,
   "max_context": 262144,
   "seed": 0,
@@ -7,10 +7,10 @@
   "gpu_memory_utilization": 0.9,
   "max_num_batched_tokens": 8192,
   "model": "/cognitive_comp/tuxiangqi/models/Qwen4-35B-A3B",
-  "source": "/cognitive_comp/songchao/Tool-Rl/ExpertsCall/data/_source",
-  "output": "/cognitive_comp/tuxiangqi/datas/moe_1120",
+  "source": "/cognitive_comp/tuxiangqi/datas/prompts",
+  "output": "/cognitive_comp/tuxiangqi/datas/moe_qwen4_500*5",
   "buckets": ["1-8k", "8-32k", "32-64k", "64-128k", ">128k"],
   "max_num_seqs": 8,
-  "capture_layers": [4,  12,  20,  28,  36,  39 ],
+  "capture_layers": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39],
   "eog_token_ids": [248046, 248044]
 }

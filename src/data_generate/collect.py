@@ -113,15 +113,16 @@ def validate_model(model: Path) -> None:
     raise FileNotFoundError(f"model weights missing under {model}")
 
 
-def validate_inputs(config: dict) -> None:
+def validate_inputs(config: dict, require_source: bool = True) -> None:
     validate_model(Path(config["model"]))
-    source = Path(config["source"])
-    files = [path for bucket in config["buckets"] for path in iter_bucket_files(source, bucket)]
-    if not files:
-        raise FileNotFoundError(f"no natural.json files in configured buckets under {source}")
-    for path in files:
-        with path.open("rb"):
-            pass
+    if require_source:
+        source = Path(config["source"])
+        files = [path for bucket in config["buckets"] for path in iter_bucket_files(source, bucket)]
+        if not files:
+            raise FileNotFoundError(f"no natural.json files in configured buckets under {source}")
+        for path in files:
+            with path.open("rb"):
+                pass
     output = Path(config["output"])
     if output.exists() and not output.is_dir():
         raise NotADirectoryError(f"output is not a directory: {output}")
@@ -677,6 +678,28 @@ def prepare_plan(config: dict, path: Path) -> None:
         _prepare_plan(config, path)
 
 
+def _plan_settings_match(metadata: dict, settings: dict) -> bool:
+    """Compare plan metadata while allowing the corpus path to move.
+
+    A prepared plan embeds every request's token_ids, so replay never reads the
+    source corpus. Only the parameters that shape the plan (per_bucket, buckets,
+    sampling) and the collection settings must still match.
+    """
+    if not isinstance(metadata, dict):
+        return False
+    for key, expected in settings.items():
+        actual = metadata.get(key)
+        if key == "selection_settings":
+            if not isinstance(actual, dict) or any(
+                actual.get(name) != value
+                for name, value in expected.items() if name != "source"
+            ):
+                return False
+        elif actual != expected:
+            return False
+    return True
+
+
 def _prepare_plan(config: dict, path: Path) -> None:
     selection_settings = {key: config[key] for key in ("source", "per_bucket", "buckets")}
     selection_settings["sampling"] = "balanced_domains"
@@ -688,13 +711,13 @@ def _prepare_plan(config: dict, path: Path) -> None:
         if not summary_path.is_file():
             raise RuntimeError(f"plan has no domain-balanced selection summary: {path}; use a new plan path")
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
-        if any(summary.get(key) != value for key, value in settings.items()):
+        if not _plan_settings_match(summary, settings):
             raise RuntimeError(f"existing plan has different settings: {path}")
         seen = set()
         with path.open(encoding="utf-8") as handle:
             for line in handle:
                 record = json.loads(line)
-                if any(record.get(key) != value for key, value in settings.items()):
+                if not _plan_settings_match(record, settings):
                     raise RuntimeError(f"existing plan has different settings: {path}")
                 key = (record["bucket"], record["id"])
                 if key in seen:
@@ -841,7 +864,11 @@ def main() -> None:
     args = parser.parse_args()
     try:
         config = load_config(args.config)
-        validate_inputs(config)
+        # A prepared plan already holds every request's token_ids, so resuming
+        # (or reusing it) does not need the original corpus to still exist.
+        plan_path = args.plan or Path(config["output"]) / "selection.jsonl"
+        resumes_plan = args.command in ("run", "prepare", "check") and plan_path.is_file()
+        validate_inputs(config, require_source=not resumes_plan)
     except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
         parser.exit(2, f"collect: {args.config}: {exc}\n")
     if args.command == "check":
