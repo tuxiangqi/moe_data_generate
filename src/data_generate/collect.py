@@ -328,6 +328,53 @@ def _load_array(path: Path, dtype, tail: tuple[int, ...]) -> np.ndarray:
     return raw.reshape((rows, *tail))
 
 
+def transpose_hidden_states_to_layer_first(
+    folder: Path,
+    rows: int,
+    num_capture: int,
+    hidden_size: int = HIDDEN_SIZE,
+    chunk_tokens: int = 4096,
+) -> None:
+    """Transpose hidden_states.bin from (T, L, D) to layer-first (L, T, D) in bounded RAM."""
+    layers_path = folder / "layers.json"
+    layers = json.loads(layers_path.read_text(encoding="utf-8"))
+    if layers.get("hidden_layout") == "layer_first":
+        return
+    hidden_path = folder / "hidden_states.bin"
+    tmp_path = folder / "hidden_states.bin.tmp"
+    src = np.memmap(hidden_path, dtype=np.uint16, mode="r", shape=(rows, num_capture, hidden_size))
+    dst = np.memmap(tmp_path, dtype=np.uint16, mode="w+", shape=(num_capture, rows, hidden_size))
+    try:
+        for start in range(0, rows, chunk_tokens):
+            stop = min(start + chunk_tokens, rows)
+            block = np.array(src[start:stop])
+            for slot in range(num_capture):
+                dst[slot, start:stop] = block[:, slot, :]
+        dst.flush()
+    except BaseException:
+        del dst, src
+        tmp_path.unlink(missing_ok=True)
+        raise
+    del dst, src
+    tmp_path.replace(hidden_path)
+    layers["hidden_layout"] = "layer_first"
+    layers_tmp = folder / "layers.json.tmp"
+    layers_tmp.write_text(json.dumps(layers), encoding="utf-8")
+    layers_tmp.replace(layers_path)
+
+
+def _load_hidden_row(folder: Path, row: int, num_capture: int) -> np.ndarray:
+    layers = json.loads((folder / "layers.json").read_text(encoding="utf-8"))
+    raw = np.fromfile(folder / "hidden_states.bin", dtype=np.uint16)
+    width = num_capture * HIDDEN_SIZE
+    if raw.size % width != 0:
+        raise ValueError(f"hidden_states.bin size {raw.size} is not a multiple of {width}")
+    rows = raw.size // width
+    if layers.get("hidden_layout") == "layer_first":
+        return raw.reshape((num_capture, rows, HIDDEN_SIZE))[:, row, :]
+    return raw.reshape((rows, num_capture, HIDDEN_SIZE))[row]
+
+
 def validate_capture(
     folder: Path,
     prompt_ids: list[int],
@@ -349,13 +396,18 @@ def validate_capture(
     weights = _load_array(
         folder / "router_weights_topk.bin", np.float32, (NUM_LAYERS, TOP_K)
     )
-    hidden = _load_array(
-        folder / "hidden_states.bin", np.uint16, (len(capture_layers), HIDDEN_SIZE)
-    )
+    # Only the row count is needed here; reading the full (multi-GB for long
+    # requests) hidden-state file just to take its shape blocks collection.
+    hidden_path = folder / "hidden_states.bin"
+    hidden_width = len(capture_layers) * HIDDEN_SIZE * 2
+    hidden_bytes = hidden_path.stat().st_size
+    if hidden_bytes % hidden_width:
+        raise ValueError(f"incomplete hidden states in {folder}")
+    hidden_rows = hidden_bytes // hidden_width
     rows = expert_ids.shape[0]
     token_ids = np.asarray(prompt_ids + output_ids, dtype=np.int32)
     if not (
-        rows == scores.shape[0] == weights.shape[0] == hidden.shape[0]
+        rows == scores.shape[0] == weights.shape[0] == hidden_rows
     ):
         raise ValueError(f"row counts differ in {folder}")
     if rows != token_ids.shape[0]:
@@ -384,6 +436,7 @@ def validate_capture(
     np.save(folder / "token_ids.npy", token_ids)
     np.save(folder / "position_ids.npy", position_ids)
     np.save(folder / "phase.npy", phase)
+    transpose_hidden_states_to_layer_first(folder, rows, len(capture_layers))
 
 
 def sampling_params(config: dict, max_new_tokens: int, **extra):
@@ -639,13 +692,15 @@ def run_smoke(config: dict) -> None:
     report = {"different_expert_positions": int(np.count_nonzero(
         prefill_ids[row] != decode_ids[row]
     )), "comparisons": {}}
-    for name, dtype, tail in (
-        ("expert_scores", np.float32, (NUM_LAYERS, NUM_EXPERTS)),
-        ("hidden_states", np.uint16, (len(config["capture_layers"]), HIDDEN_SIZE)),
-    ):
-        x = _load_array(smoke_dir / prefill["request_id"] / f"{name}.bin", dtype, tail)[row]
-        y = _load_array(smoke_dir / decode["request_id"] / f"{name}.bin", dtype, tail)[row]
-        if dtype == np.uint16:
+    for name in ("expert_scores", "hidden_states"):
+        if name == "expert_scores":
+            tail = (NUM_LAYERS, NUM_EXPERTS)
+            x = _load_array(smoke_dir / prefill["request_id"] / f"{name}.bin", np.float32, tail)[row]
+            y = _load_array(smoke_dir / decode["request_id"] / f"{name}.bin", np.float32, tail)[row]
+        else:
+            num_capture = len(config["capture_layers"])
+            x = _load_hidden_row(smoke_dir / prefill["request_id"], row, num_capture)
+            y = _load_hidden_row(smoke_dir / decode["request_id"], row, num_capture)
             x = (x.astype(np.uint32) << 16).view(np.float32)
             y = (y.astype(np.uint32) << 16).view(np.float32)
         norm_x = np.linalg.norm(x, axis=1)
