@@ -13,6 +13,8 @@ import torch
 
 from vllm.distributed.parallel_state import get_tp_group
 
+from .capture_io import write_array
+
 logger = logging.getLogger(__name__)
 
 class ExpertPredictionCapturer:
@@ -24,12 +26,16 @@ class ExpertPredictionCapturer:
         top_k: int,
         hidden_size: int,
         capture_layers: tuple[int, ...],
+        hc_count: int = 1,
+        expert_scores_dtype: str = "float32",
     ) -> None:
         device = torch.device("cuda", torch.cuda.current_device())
         self.num_layers = num_layers
         self.num_experts = num_experts
         self.top_k = top_k
         self.hidden_size = hidden_size
+        self.hc_count = hc_count
+        self.expert_scores_dtype = expert_scores_dtype
         self.capture_layers = capture_layers
         self._layer_to_slot = {layer: slot for slot, layer in enumerate(capture_layers)}
         self.expert_ids = torch.empty(
@@ -39,7 +45,7 @@ class ExpertPredictionCapturer:
         )
         self.expert_scores = torch.empty(
             (max_num_batched_tokens, num_layers, num_experts),
-            dtype=torch.float32,
+            dtype=torch.bfloat16 if expert_scores_dtype == "bfloat16" else torch.float32,
             device=device,
         )
         self.router_weights = torch.empty(
@@ -48,13 +54,16 @@ class ExpertPredictionCapturer:
             device=device,
         )
         self.hidden = torch.empty(
-            (max_num_batched_tokens, len(capture_layers), hidden_size),
+            (max_num_batched_tokens, len(capture_layers), hc_count, hidden_size),
             dtype=torch.bfloat16,
             device=device,
         )
         self._copy_stream = torch.cuda.Stream()
         self._cursor: dict[str, int] = {}
         self.rows_by_layer: dict[int, int] = {}
+        self.hidden_rows_by_layer: dict[int, int] = {}
+        self.verified_hidden_rows: dict[int, int] = {}
+        self.verify_hc_step = False
         self._root = Path(os.environ["MOE_COLLECT_DIR"])
         self._root.mkdir(parents=True, exist_ok=True)
         logger.info(
@@ -86,9 +95,27 @@ class ExpertPredictionCapturer:
         scores = self.expert_scores[:n, layer_id]
         scores.copy_(logits[:n])
         self.router_weights[:n, layer_id].copy_(topk_weights[:n])
-        slot = self._layer_to_slot.get(layer_id)
-        if slot is not None:
-            self.hidden[:n, slot].copy_(hidden_states[:n])
+        if self.hc_count == 1 and layer_id in self._layer_to_slot:
+            self.capture_hidden(layer_id, hidden_states)
+
+    def capture_hidden(self, layer_id: int, hidden_states: torch.Tensor) -> None:
+        n = hidden_states.shape[0]
+        if hidden_states.shape != (n, self.hc_count * self.hidden_size):
+            raise RuntimeError(f"Unexpected hidden shape at layer {layer_id}: {hidden_states.shape}")
+        slot = self._layer_to_slot[layer_id]
+        self.hidden[:n, slot].copy_(hidden_states.unflatten(-1, (self.hc_count, self.hidden_size)))
+        self.hidden_rows_by_layer[layer_id] = n
+
+    def verify_hidden(self, layer_id: int, native_hidden: torch.Tensor) -> None:
+        if not self.verify_hc_step:
+            return
+        rows = native_hidden.shape[0]
+        captured = self.hidden[:rows, self._layer_to_slot[layer_id]].flatten(1)
+        torch.testing.assert_close(
+            captured, native_hidden, rtol=0, atol=0,
+            msg=lambda details: f"HC output at layer {layer_id}\n{details}",
+        )
+        self.verified_hidden_rows[layer_id] = rows
 
     def forget(self, request_id: str) -> None:
         self._cursor.pop(request_id, None)
@@ -107,6 +134,13 @@ class ExpertPredictionCapturer:
         ]
         if missing:
             raise RuntimeError(f"MoE capture missing {n} rows at layers {missing}")
+        missing = [layer for layer in self.capture_layers if self.hidden_rows_by_layer.get(layer, 0) < n]
+        if missing:
+            raise RuntimeError(f"Hidden-state capture missing {n} rows at layers {missing}")
+        if self.verify_hc_step:
+            missing = [layer for layer in self.capture_layers if self.verified_hidden_rows.get(layer, 0) < n]
+            if missing:
+                raise RuntimeError(f"Native HC comparison missing {n} rows at layers {missing}")
         compute = torch.cuda.current_stream()
         ids = self.expert_ids[:n]
         scores = self.expert_scores[:n]
@@ -122,6 +156,8 @@ class ExpertPredictionCapturer:
             event.record(self._copy_stream)
         event.synchronize()
         ids_np = ids_cpu.numpy()
+        if scores_cpu.dtype == torch.bfloat16:
+            scores_cpu = scores_cpu.view(torch.uint16)
         scores_np = scores_cpu.numpy()
         weights_np = weights_cpu.numpy()
         hidden_np = hidden_cpu.view(torch.uint16).numpy()
@@ -141,6 +177,11 @@ class ExpertPredictionCapturer:
             folder = self._root / req_id
             folder.mkdir(parents=True, exist_ok=True)
             if not (folder / "layers.json").exists():
+                format_metadata = (
+                    {"hc_count": self.hc_count, "expert_scores_dtype": self.expert_scores_dtype}
+                    if (self.hc_count, self.expert_scores_dtype) != (1, "float32")
+                    else {}
+                )
                 (folder / "layers.json").write_text(
                     json.dumps(
                         {
@@ -149,6 +190,8 @@ class ExpertPredictionCapturer:
                             "num_experts": self.num_experts,
                             "top_k": self.top_k,
                             "hidden_size": self.hidden_size,
+                            "hidden_layout": "token_first",
+                            **format_metadata,
                         }
                     ),
                     encoding="utf-8",
@@ -161,8 +204,8 @@ class ExpertPredictionCapturer:
 
 
 def _append(path: Path, array: np.ndarray) -> None:
-    with path.open("ab") as handle:
-        array.tofile(handle)
+    with path.open("ab", buffering=0) as handle:
+        write_array(handle, array)
 
 
 def capture_layers_from_env(num_layers: int) -> tuple[int, ...]:

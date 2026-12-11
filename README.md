@@ -46,6 +46,15 @@ PY
 
 使用 **Qwen4-35B-A3B** checkpoint，目录须包含模型配置、tokenizer（含 `tiktoken.model`）和全部权重分片。当前输出格式固定为 40 层、256 个 experts、top-8、hidden size 2048。`data_generate.qwen4_moe_plugin` 通过 vLLM 0.32.0 插件机制将 `qwen4_moe` / `Qwen4MoeForConditionalGeneration` 映射到内置 `Qwen4Exp` 实现。显存还要容纳 KV cache、采集缓冲区和运行时开销。
 
+用 `CONFIG=config/collect.qwen4.hc4.json` 启用四路隐藏状态采集。`capture_layers`
+只控制隐藏状态的层和顺序，路由数据始终采全 40 层。该配置使用模型的文本模式。
+隐藏状态取每层 MLP 残差
+注入后的四路输出，按 BF16 `[token, layer, 4, 2048]` 追加写入，请求完成时
+按 1024 token 分块转为 `[layer, token, 4, 2048]`。`expert_scores.bin`
+保存 BF16 原始 router logits，形状为 `[token, 40, 256]`。
+`layers.json` 记录 `hidden_layout`、`hc_count` 和 `expert_scores_dtype`。
+旧数据缺省为单路和 FP32 分数。
+
 下面生成一份用于 smoke 和小批量验收的配置及一条合成输入。编辑第一行的模型路径，Slurm 上则使用计算节点能访问的共享路径。
 
 ```bash

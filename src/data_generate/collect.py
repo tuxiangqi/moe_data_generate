@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 import fcntl
 from importlib.metadata import PackageNotFoundError, version
 from itertools import chain
 import json
+import multiprocessing
 import os
 import random
 import tempfile
@@ -20,10 +21,23 @@ from pathlib import Path
 
 import numpy as np
 
+from .capture_io import read_array, write_array
+
 NUM_LAYERS = 40
 TOP_K = 8
 NUM_EXPERTS = 256
 HIDDEN_SIZE = 2048
+SCORE_STORAGE_DTYPES = {"float32": np.dtype(np.float32), "bfloat16": np.dtype(np.uint16)}
+
+
+def capture_format(metadata: dict) -> tuple[int, str]:
+    hc_count = metadata.get("hc_count", 1)
+    scores_dtype = metadata.get("expert_scores_dtype", "float32")
+    if type(hc_count) is not int or hc_count not in (1, 4):
+        raise ValueError("hc_count must be 1 or 4")
+    if scores_dtype not in ("float32", "bfloat16"):
+        raise ValueError("expert_scores_dtype must be float32 or bfloat16")
+    return hc_count, scores_dtype
 
 
 def load_config(path: Path) -> dict:
@@ -56,6 +70,7 @@ def load_config(path: Path) -> dict:
             or len(set(layers)) != len(layers)):
         raise ValueError(f"capture_layers must contain unique layer IDs in 0..{NUM_LAYERS - 1}")
     collection_concurrency(config)
+    capture_format(config)
     return config
 
 
@@ -305,27 +320,33 @@ def select_records(config: dict, tokenizer, bucket: str) -> list[dict]:
     return chosen
 
 
-def capture_row_bytes(capture_layers: list[int]) -> dict[str, int]:
+def capture_row_bytes(
+    capture_layers: list[int], hc_count: int = 1, scores_dtype: str = "float32",
+) -> dict[str, int]:
     return {
         "expert_ids.bin": NUM_LAYERS * TOP_K * 4,
-        "expert_scores.bin": NUM_LAYERS * NUM_EXPERTS * 4,
+        "expert_scores.bin": NUM_LAYERS * NUM_EXPERTS * SCORE_STORAGE_DTYPES[scores_dtype].itemsize,
         "router_weights_topk.bin": NUM_LAYERS * TOP_K * 4,
-        "hidden_states.bin": len(capture_layers) * HIDDEN_SIZE * 2,
+        "hidden_states.bin": len(capture_layers) * hc_count * HIDDEN_SIZE * 2,
     }
 
 
-def estimate_prefill_bytes(records: list[dict], capture_layers: list[int]) -> int:
-    bytes_per_token = sum(capture_row_bytes(capture_layers).values()) + 9
+def estimate_prefill_bytes(
+    records: list[dict], capture_layers: list[int], hc_count: int = 1, scores_dtype: str = "float32",
+) -> int:
+    bytes_per_token = sum(capture_row_bytes(capture_layers, hc_count, scores_dtype).values()) + 9
     return sum(item["prompt_len"] for item in records) * bytes_per_token
 
 
 def _load_array(path: Path, dtype, tail: tuple[int, ...]) -> np.ndarray:
-    raw = np.fromfile(path, dtype=dtype)
-    width = int(np.prod(tail))
-    if raw.size % width != 0:
-        raise ValueError(f"{path.name} size {raw.size} is not a multiple of {width}")
-    rows = raw.size // width
-    return raw.reshape((rows, *tail))
+    width = int(np.prod(tail)) * np.dtype(dtype).itemsize
+    rows, remainder = divmod(path.stat().st_size, width)
+    if remainder:
+        raise ValueError(f"{path.name} contains an incomplete {width}-byte row")
+    array = np.empty((rows, *tail), dtype=dtype)
+    with path.open("rb", buffering=0) as handle:
+        read_array(handle, array)
+    return array
 
 
 def transpose_hidden_states_to_layer_first(
@@ -333,29 +354,35 @@ def transpose_hidden_states_to_layer_first(
     rows: int,
     num_capture: int,
     hidden_size: int = HIDDEN_SIZE,
-    chunk_tokens: int = 4096,
+    chunk_tokens: int = 1024,
 ) -> None:
-    """Transpose hidden_states.bin from (T, L, D) to layer-first (L, T, D) in bounded RAM."""
+    """Exchange the token and layer axes while preserving the hidden axes."""
     layers_path = folder / "layers.json"
     layers = json.loads(layers_path.read_text(encoding="utf-8"))
     if layers.get("hidden_layout") == "layer_first":
         return
+    hc_count, _ = capture_format(layers)
     hidden_path = folder / "hidden_states.bin"
     tmp_path = folder / "hidden_states.bin.tmp"
-    src = np.memmap(hidden_path, dtype=np.uint16, mode="r", shape=(rows, num_capture, hidden_size))
-    dst = np.memmap(tmp_path, dtype=np.uint16, mode="w+", shape=(num_capture, rows, hidden_size))
+    slot_width = hc_count * hidden_size
+    itemsize = np.dtype(np.uint16).itemsize
     try:
-        for start in range(0, rows, chunk_tokens):
-            stop = min(start + chunk_tokens, rows)
-            block = np.array(src[start:stop])
-            for slot in range(num_capture):
-                dst[slot, start:stop] = block[:, slot, :]
-        dst.flush()
+        # Stream ordinary file I/O so Lustre does not have to fault pages
+        # from the source and destination mappings in the same process.
+        with hidden_path.open("rb", buffering=0) as src, tmp_path.open("wb", buffering=0) as dst:
+            buffer = np.empty((min(chunk_tokens, rows), num_capture, slot_width), dtype=np.uint16)
+            for start in range(0, rows, chunk_tokens):
+                count = min(chunk_tokens, rows - start)
+                block = buffer[:count]
+                read_array(src, block)
+                for slot in range(num_capture):
+                    dst.seek((slot * rows + start) * slot_width * itemsize)
+                    write_array(dst, block[:, slot])
+            dst.flush()
+            os.fsync(dst.fileno())
     except BaseException:
-        del dst, src
         tmp_path.unlink(missing_ok=True)
         raise
-    del dst, src
     tmp_path.replace(hidden_path)
     layers["hidden_layout"] = "layer_first"
     layers_tmp = folder / "layers.json.tmp"
@@ -363,16 +390,30 @@ def transpose_hidden_states_to_layer_first(
     layers_tmp.replace(layers_path)
 
 
+def _bf16_to_float32(bits: np.ndarray) -> np.ndarray:
+    return (bits.astype(np.uint32) << 16).view(np.float32)
+
+
+def _load_scores_row(folder: Path, row: int) -> np.ndarray:
+    layers = json.loads((folder / "layers.json").read_text(encoding="utf-8"))
+    _, scores_dtype = capture_format(layers)
+    raw = np.memmap(folder / "expert_scores.bin", dtype=SCORE_STORAGE_DTYPES[scores_dtype], mode="r")
+    scores = raw.reshape(-1, NUM_LAYERS, NUM_EXPERTS)[row]
+    return _bf16_to_float32(scores) if scores_dtype == "bfloat16" else scores
+
+
 def _load_hidden_row(folder: Path, row: int, num_capture: int) -> np.ndarray:
     layers = json.loads((folder / "layers.json").read_text(encoding="utf-8"))
-    raw = np.fromfile(folder / "hidden_states.bin", dtype=np.uint16)
-    width = num_capture * HIDDEN_SIZE
+    hc_count, _ = capture_format(layers)
+    tail = (hc_count, HIDDEN_SIZE) if hc_count > 1 else (HIDDEN_SIZE,)
+    raw = np.memmap(folder / "hidden_states.bin", dtype=np.uint16, mode="r")
+    width = num_capture * hc_count * HIDDEN_SIZE
     if raw.size % width != 0:
         raise ValueError(f"hidden_states.bin size {raw.size} is not a multiple of {width}")
     rows = raw.size // width
     if layers.get("hidden_layout") == "layer_first":
-        return raw.reshape((num_capture, rows, HIDDEN_SIZE))[:, row, :]
-    return raw.reshape((rows, num_capture, HIDDEN_SIZE))[row]
+        return raw.reshape((num_capture, rows, *tail))[:, row]
+    return raw.reshape((rows, num_capture, *tail))[row]
 
 
 def validate_capture(
@@ -383,39 +424,45 @@ def validate_capture(
     stop_reason: str,
     max_new_tokens: int | None,
     capture_layers: list[int],
+    *,
+    expected_format: tuple[int, str] | None = None,
 ) -> None:
     layers = json.loads((folder / "layers.json").read_text(encoding="utf-8"))
     if layers["capture_layers"] != capture_layers:
         raise ValueError(
             f"{folder.name}: captured layers {layers['capture_layers']}, expected {capture_layers}"
         )
+    hc_count, scores_dtype = capture_format(layers)
+    if expected_format is not None and (hc_count, scores_dtype) != expected_format:
+        raise ValueError(f"unexpected capture format in {folder}")
     expert_ids = _load_array(folder / "expert_ids.bin", np.int32, (NUM_LAYERS, TOP_K))
-    scores = _load_array(
-        folder / "expert_scores.bin", np.float32, (NUM_LAYERS, NUM_EXPERTS)
-    )
     weights = _load_array(
         folder / "router_weights_topk.bin", np.float32, (NUM_LAYERS, TOP_K)
     )
-    # Only the row count is needed here; reading the full (multi-GB for long
-    # requests) hidden-state file just to take its shape blocks collection.
-    hidden_path = folder / "hidden_states.bin"
-    hidden_width = len(capture_layers) * HIDDEN_SIZE * 2
-    hidden_bytes = hidden_path.stat().st_size
-    if hidden_bytes % hidden_width:
-        raise ValueError(f"incomplete hidden states in {folder}")
-    hidden_rows = hidden_bytes // hidden_width
     rows = expert_ids.shape[0]
     token_ids = np.asarray(prompt_ids + output_ids, dtype=np.int32)
-    if not (
-        rows == scores.shape[0] == weights.shape[0] == hidden_rows
-    ):
-        raise ValueError(f"row counts differ in {folder}")
+    for name, width in capture_row_bytes(capture_layers, hc_count, scores_dtype).items():
+        if (folder / name).stat().st_size != rows * width:
+            raise ValueError(f"row counts differ in {folder / name}")
     if rows != token_ids.shape[0]:
         raise ValueError(
             f"{folder.name}: captured {rows} rows, tokens {token_ids.shape[0]}"
         )
-    if not np.isfinite(scores).all() or not np.isfinite(weights).all():
+    if not np.isfinite(weights).all():
         raise ValueError(f"non-finite router values in {folder}")
+    score_block_rows = 128
+    score_buffer = np.empty((min(score_block_rows, rows), NUM_LAYERS, NUM_EXPERTS),
+                            dtype=SCORE_STORAGE_DTYPES[scores_dtype])
+    with (folder / "expert_scores.bin").open("rb", buffering=0) as scores:
+        for start in range(0, rows, score_block_rows):
+            block = score_buffer[:min(score_block_rows, rows - start)]
+            read_array(scores, block)
+            if scores_dtype == "bfloat16":
+                finite = ((block & 0x7F80) != 0x7F80).all()
+            else:
+                finite = np.isfinite(block).all()
+            if not finite:
+                raise ValueError(f"invalid router scores in {folder}")
     if expert_ids.min() < 0 or expert_ids.max() >= NUM_EXPERTS:
         raise ValueError(f"expert id out of range in {folder}")
     weight_sum = weights.sum(axis=2)
@@ -457,7 +504,7 @@ def sampling_params(config: dict, max_new_tokens: int, **extra):
     )
 
 
-def make_engine(config: dict, collect_dir: Path):
+def make_engine(config: dict, collect_dir: Path, *, verify_hc_capture: bool = False):
     try:
         vllm_version = version("vllm")
     except PackageNotFoundError as exc:
@@ -469,6 +516,10 @@ def make_engine(config: dict, collect_dir: Path):
     os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "1"
     os.environ["MOE_COLLECT_DIR"] = str(collect_dir)
     os.environ["MOE_CAPTURE_LAYERS"] = json.dumps(config["capture_layers"])
+    hc_count, scores_dtype = capture_format(config)
+    os.environ["MOE_CAPTURE_HC_COUNT"] = str(hc_count)
+    os.environ["MOE_EXPERT_SCORES_DTYPE"] = scores_dtype
+    os.environ["MOE_VERIFY_HC_CAPTURE"] = str(int(verify_hc_capture and hc_count == 4))
     os.environ.setdefault("MOE_REPEAT_PERIOD_MAX", "512")
     os.environ.setdefault("MOE_REPEAT_MIN_TOKENS", "96")
     os.environ.setdefault("MOE_REPEAT_DIVERSITY_WINDOW", "2048")
@@ -489,6 +540,8 @@ def make_engine(config: dict, collect_dir: Path):
         max_num_batched_tokens=int(config["max_num_batched_tokens"]),
         trust_remote_code=True,
         enforce_eager=True,
+        language_model_only=config.get("language_model_only", False),
+        disable_custom_all_reduce=config.get("disable_custom_all_reduce", False),
         worker_cls="data_generate.vllm_worker.CaptureWorker",
         scheduler_cls="data_generate.vllm_scheduler.CaptureScheduler",
         enable_trace_replay=True,
@@ -522,8 +575,12 @@ def finish_request(config: dict, collect_dir: Path, output, prompt_ids: list[int
     folder = collect_dir / capture_id if capture_id is not None else locate_capture_dir(
         collect_dir, output.request_id
     )
+    return _finish_capture(config, folder, prompt_ids, list(output.outputs[0].token_ids), max_new_tokens)
+
+
+def _finish_capture(config: dict, folder: Path, prompt_ids: list[int],
+                    generated: list[int], max_new_tokens: int | None):
     stop = json.loads((folder / "stop.json").read_text(encoding="utf-8"))
-    generated = list(output.outputs[0].token_ids)
     validate_capture(
         folder,
         prompt_ids,
@@ -532,6 +589,7 @@ def finish_request(config: dict, collect_dir: Path, output, prompt_ids: list[int
         stop["stop_reason"],
         max_new_tokens if stop["stop_reason"] == "max_new_tokens" else None,
         config["capture_layers"],
+        expected_format=capture_format(config),
     )
     meta = {
         "request_id": folder.name,
@@ -599,7 +657,7 @@ def run_smoke(config: dict) -> None:
     smoke_root.mkdir(parents=True, exist_ok=True)
     smoke_dir = Path(tempfile.mkdtemp(prefix="run-", dir=smoke_root))
     print(f"smoke output: {smoke_dir}", flush=True)
-    llm = make_engine(config, smoke_dir)
+    llm = make_engine(config, smoke_dir, verify_hc_capture=True)
     eog = int(config["eog_token_ids"][0])
     filler = 100
     while filler in prompt or filler in config["eog_token_ids"]:
@@ -689,33 +747,41 @@ def run_smoke(config: dict) -> None:
     # Near-tied logits can change top-k membership, even for aligned tokens.
     # Each request's IDs/logits are already checked by validate_capture.
     row = len(split) - 1
+    hc_count, _ = capture_format(config)
     report = {"different_expert_positions": int(np.count_nonzero(
         prefill_ids[row] != decode_ids[row]
-    )), "comparisons": {}}
+    )), "comparisons": {}, "native_hc_comparison": hc_count == 4}
+    failed = []
     for name in ("expert_scores", "hidden_states"):
         if name == "expert_scores":
-            tail = (NUM_LAYERS, NUM_EXPERTS)
-            x = _load_array(smoke_dir / prefill["request_id"] / f"{name}.bin", np.float32, tail)[row]
-            y = _load_array(smoke_dir / decode["request_id"] / f"{name}.bin", np.float32, tail)[row]
+            x = _load_scores_row(smoke_dir / prefill["request_id"], row)
+            y = _load_scores_row(smoke_dir / decode["request_id"], row)
         else:
             num_capture = len(config["capture_layers"])
             x = _load_hidden_row(smoke_dir / prefill["request_id"], row, num_capture)
             y = _load_hidden_row(smoke_dir / decode["request_id"], row, num_capture)
-            x = (x.astype(np.uint32) << 16).view(np.float32)
-            y = (y.astype(np.uint32) << 16).view(np.float32)
-        norm_x = np.linalg.norm(x, axis=1)
-        norm_y = np.linalg.norm(y, axis=1)
-        cosine = np.sum(x * y, axis=1) / np.maximum(norm_x * norm_y, 1e-20)
-        relative_error = np.linalg.norm(x - y, axis=1) / np.maximum(norm_x, 1e-20)
+            x = _bf16_to_float32(x)
+            y = _bf16_to_float32(y)
+        norm_x = np.linalg.norm(x, axis=-1)
+        norm_y = np.linalg.norm(y, axis=-1)
+        cosine = np.sum(x * y, axis=-1) / np.maximum(norm_x * norm_y, 1e-20)
+        relative_error = np.linalg.norm(x - y, axis=-1) / np.maximum(norm_x, 1e-20)
         report["comparisons"][name] = {
             "cosine_per_layer": cosine.tolist(),
             "relative_error_per_layer": relative_error.tolist(),
         }
-        # Smoke sanity bounds, not a claim of bitwise inference equivalence.
-        if (not np.isfinite(cosine).all() or not np.isfinite(relative_error).all()
-                or np.min(cosine) < 0.99 or np.max(relative_error) > 0.1):
-            raise RuntimeError(f"prefill/decode numerical mismatch: {report}")
+        if not np.isfinite(cosine).all() or not np.isfinite(relative_error).all():
+            failed.append(name)
+        # Individual HC streams can diverge between prefill and decode after
+        # near-tied router decisions. The worker checks HC4 against the native
+        # materialized residual for the same forward pass.
+        elif (name == "expert_scores" or hc_count == 1) and (
+            np.min(cosine) < 0.99 or np.max(relative_error) > 0.1
+        ):
+            failed.append(name)
     (smoke_dir / "comparison.json").write_text(json.dumps(report, indent=2))
+    if failed:
+        raise RuntimeError(f"prefill/decode numerical mismatch in {failed}: {report}")
     print(f"prefill/decode comparison: {report}", flush=True)
     print("smoke ok")
 
@@ -827,14 +893,38 @@ def completed_record(dest: Path, record: dict, config: dict) -> bool:
     if (layers.get("capture_layers") != config["capture_layers"]
             or meta.get("capture_layers") != config["capture_layers"]):
         raise RuntimeError(f"existing result has incompatible capture layers: {dest}")
+    hc_count, scores_dtype = capture_format(layers)
+    if (hc_count, scores_dtype) != capture_format(config):
+        raise RuntimeError(f"existing result has incompatible capture format: {dest}")
+    if hc_count > 1 and layers.get("hidden_layout") != "layer_first":
+        raise RuntimeError(f"existing result has unfinalized hidden layout: {dest}")
     rows = meta["prompt_len"] + meta["generated_len"]
-    for name, width in capture_row_bytes(config["capture_layers"]).items():
+    for name, width in capture_row_bytes(config["capture_layers"], hc_count, scores_dtype).items():
         if (dest / name).stat().st_size != rows * width:
             raise RuntimeError(f"incomplete existing result: {dest / name}")
     for name in ("token_ids.npy", "phase.npy", "position_ids.npy"):
         if np.load(dest / name, mmap_mode="r").shape != (rows,):
             raise RuntimeError(f"incomplete existing result: {dest / name}")
     return True
+
+
+def _publish_capture(config: dict, active: Path, record: dict, generated: list[int],
+                     internal_id: str, run_id: str, shard_index: int) -> None:
+    src = active / internal_id
+    meta = _finish_capture(config, src, record["token_ids"], generated, config["max_new_tokens"])
+    bucket = record["bucket"]
+    output = Path(config["output"])
+    dest = output / bucket / record["id"]
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    meta.update(corpus_id=record["id"], source_meta=record["meta"],
+                collection_settings=collection_settings(config))
+    (src / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    src.rename(dest)
+    manifest = output / bucket / "manifests" / f"{run_id}-shard-{shard_index}.jsonl"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    with manifest.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"corpus_id": record["id"], "stop_reason": meta["stop_reason"]}) + "\n")
+    print(bucket, record["id"], meta["stop_reason"], meta["generated_len"], flush=True)
 
 
 def run_collection(config: dict, plan: Path | None = None,
@@ -872,33 +962,21 @@ def run_collection(config: dict, plan: Path | None = None,
     llm = make_engine(config, active)
     run_id = os.environ.get("SLURM_JOB_ID", active.name)
 
-    def publish(record, result, internal_id):
-        meta = finish_request(config, active, result, record["token_ids"],
-                              config["max_new_tokens"], capture_id=internal_id)
-        bucket = record["bucket"]
-        dest = output / bucket / record["id"]
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        src = active / internal_id
-        meta.update(corpus_id=record["id"], source_meta=record["meta"],
-                    collection_settings=collection_settings(config))
-        (src / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
-        src.rename(dest)
-        manifest = output / bucket / "manifests" / f"{run_id}-shard-{shard_index}.jsonl"
-        manifest.parent.mkdir(parents=True, exist_ok=True)
-        with manifest.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"corpus_id": record["id"], "stop_reason": meta["stop_reason"]}) + "\n")
-        print(bucket, record["id"], meta["stop_reason"], meta["generated_len"], flush=True)
-
     params = sampling_params(config, config["max_new_tokens"])
     results = iter_completed_requests(llm, config, chain((first,), records), params)
     writes = deque()
-    with ThreadPoolExecutor(max_workers=1) as writer:
-        for result in results:
+    # Keep NumPy and filesystem operations in a process without CUDA or the
+    # engine client's multiprocessing locks.
+    with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as writer:
+        for record, result, internal_id in results:
             while writes and writes[0].done():
                 writes.popleft().result()
             if len(writes) >= config["max_num_seqs"]:
                 writes.popleft().result()
-            writes.append(writer.submit(publish, *result))
+            writes.append(writer.submit(
+                _publish_capture, config, active, record, list(result.outputs[0].token_ids),
+                internal_id, run_id, shard_index,
+            ))
         for write in writes:
             write.result()
 
@@ -953,7 +1031,7 @@ def main() -> None:
                 eligible, total = count_eligible(config, tokenizer, bucket)
                 print(f">128k eligible {eligible} / {total}")
             records = select_records(config, tokenizer, bucket)
-            nbytes = estimate_prefill_bytes(records, config["capture_layers"])
+            nbytes = estimate_prefill_bytes(records, config["capture_layers"], *capture_format(config))
             total_bytes += nbytes
             print(f"{bucket}: {len(records)} prompts, prefill {nbytes} bytes")
         print(f"prefill total {total_bytes} bytes")

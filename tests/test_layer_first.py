@@ -11,6 +11,7 @@ from data_generate.collect import (
     NUM_LAYERS,
     TOP_K,
     _load_hidden_row,
+    _load_scores_row,
     transpose_hidden_states_to_layer_first,
     validate_capture,
 )
@@ -97,6 +98,42 @@ class LayerFirstHiddenStatesTest(unittest.TestCase):
             self.assertEqual(layers["hidden_layout"], "layer_first")
             for t in range(rows):
                 np.testing.assert_array_equal(_load_hidden_row(folder, t, len(capture_layers)), orig[t])
+
+    def test_hc4_capture_round_trips_all_streams_and_bf16_scores(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            rows = 3
+            capture_layers = [39, 2]
+            metadata = {
+                "capture_layers": capture_layers,
+                "hc_count": 4,
+                "expert_scores_dtype": "bfloat16",
+                "hidden_layout": "token_first",
+            }
+            (folder / "layers.json").write_text(json.dumps(metadata), encoding="utf-8")
+            rng = np.random.default_rng(11)
+            hidden = rng.integers(
+                0, 65535, size=(rows, len(capture_layers), 4, HIDDEN_SIZE), dtype=np.uint16
+            )
+            hidden.tofile(folder / "hidden_states.bin")
+            scores = (np.arange(rows * NUM_LAYERS * NUM_EXPERTS) % 17 - 8).astype(np.float32)
+            (scores.view(np.uint32) >> 16).astype(np.uint16).tofile(folder / "expert_scores.bin")
+            np.zeros((rows, NUM_LAYERS, TOP_K), dtype=np.int32).tofile(folder / "expert_ids.bin")
+            np.full((rows, NUM_LAYERS, TOP_K), 1.0 / TOP_K, dtype=np.float32).tofile(
+                folder / "router_weights_topk.bin"
+            )
+
+            validate_capture(
+                folder, [10, 11], [20], {999}, "max_new_tokens", 1, capture_layers,
+                expected_format=(4, "bfloat16"),
+            )
+            metadata = json.loads((folder / "layers.json").read_text(encoding="utf-8"))
+            self.assertEqual(metadata["hidden_layout"], "layer_first")
+            for t in range(rows):
+                np.testing.assert_array_equal(_load_hidden_row(folder, t, len(capture_layers)), hidden[t])
+                np.testing.assert_array_equal(
+                    _load_scores_row(folder, t), scores.reshape(rows, NUM_LAYERS, NUM_EXPERTS)[t]
+                )
 
 
 if __name__ == "__main__":

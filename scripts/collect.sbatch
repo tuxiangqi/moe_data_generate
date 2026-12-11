@@ -32,7 +32,8 @@ COLLECT_OUTPUT=$("$PYTHON" -m data_generate.collect check --config "$CONFIG")
 mkdir -p "$COLLECT_OUTPUT"
 # Prevent overlapping submissions from writing the same dataset.
 exec 9>"$COLLECT_OUTPUT/.collection.lock"
-flock -n 9 || { echo 'Another collection job holds this output directory' >&2; exit 1; }
+# Wait for a predecessor to release the directory (handover after restart).
+flock -w 300 9 || { echo 'Another collection job holds this output directory' >&2; exit 1; }
 export PLAN="${PLAN:-$COLLECT_OUTPUT/selection.jsonl}"
 "$PYTHON" -m data_generate.collect prepare --config "$CONFIG" --plan "$PLAN"
 echo "nodes=$SLURM_NNODES instances=$SLURM_NTASKS TP=$TP_SIZE plan=$PLAN"
